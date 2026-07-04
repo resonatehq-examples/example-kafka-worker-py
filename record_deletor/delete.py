@@ -40,7 +40,20 @@ async def workflow(ctx: Context, record_id: str, offset: int) -> None:
     await ctx.run(enqueue, record_id, offset)
 
 
-def consume(r: Resonate) -> None:
+def _poll_loop(r: Resonate, loop: asyncio.AbstractEventLoop) -> None:
+    """Blocking Kafka poll loop, intended to run in a thread via asyncio.to_thread.
+
+    confluent-kafka's consumer.poll() is a blocking C-extension call; running
+    it directly on the asyncio event loop starves the Resonate SDK's background
+    tasks (SSE listener, heartbeat, workflow execution) so no durable workflow
+    ever progresses.  Moving the loop to a thread pool worker keeps the event
+    loop free.
+
+    r.run() internally calls asyncio.Future() and asyncio.create_task(), both
+    of which must run on the event loop thread.  loop.call_soon_threadsafe()
+    schedules each r.run() call back onto the event loop so those asyncio
+    primitives are always invoked from the correct thread.
+    """
     consumer.subscribe(["records_to_be_deleted"])
     try:
         while True:
@@ -57,9 +70,10 @@ def consume(r: Resonate) -> None:
                     record_id = [record_id]
                 rid = record_id[0]
                 offset = msg.offset()
-                # Fire-and-forget: r.run returns a handle; the Resonate server
-                # tracks and executes the workflow durably.
-                r.run(rid, workflow, rid, offset)
+                # Fire-and-forget: schedule r.run() on the event loop thread so
+                # the asyncio primitives it uses (Future, create_task) are
+                # always called from the correct thread.
+                loop.call_soon_threadsafe(r.run, rid, workflow, rid, offset)
             except Exception as e:
                 print(f"Error processing message: {e}")
     except KeyboardInterrupt:
@@ -77,7 +91,10 @@ async def _main() -> None:
     r.register(enqueue)
     r.register(workflow)
     print("processor running", flush=True)
-    consume(r)
+    # Run the blocking Kafka poll loop in a thread so the asyncio event loop
+    # remains free to execute the Resonate SDK's background tasks.
+    loop = asyncio.get_running_loop()
+    await asyncio.to_thread(_poll_loop, r, loop)
 
 
 def main() -> None:
